@@ -68,6 +68,11 @@
  *      its own four slides, in the same place in the deck.
  *   Run stopTimeAndTemp to stop the one-minute updates. The kiosk part keeps
  *   running.
+ *   Changing the words: in the deck, Time & Temp > Change sign words. No code
+ *   needed, and no new deployment. The menu needs this script to be bound to
+ *   the deck (opened from the deck's Extensions > Apps Script). Anyone who
+ *   can edit the deck can use it. Reload the deck once after pasting this
+ *   code so the menu appears.
  *
  * SETUP, Part 3 (one time, after Part 2):
  *   1. In the deck: File > Share > Publish to web > Publish, with
@@ -106,11 +111,11 @@ var USER_AGENT = '(Baxter Academy entryway kiosk, tyler.beaulieu@baxter-academy.
 var TT_CONFIG = {
   // Drive file ID or share link of glyphs.json. An https:// URL to the raw
   // file works too.
-  GLYPHS: '',
+  GLYPHS: '1QCFAW2MUO-tUvOuSJ0rH91FW6EMxjXfO',
   // Drive file ID or share link of the building drawing. It covers each sign
   // slide, behind the lights. Leave blank for none. The sky only shows
   // through where the PNG is transparent.
-  BUILDING_IMAGE: '',
+  BUILDING_IMAGE: '1LG8ycjVWKYU9ZXP4vX5hvUMvnOEYoY9T',
 
   // Where the four slides go, counting from 0 (0 = the start of the deck).
   // null puts them at the end. Once the slides exist, running setup again
@@ -119,8 +124,10 @@ var TT_CONFIG = {
   INSERT_AT: null,
 
   // The two words the sign switches between, up to 4 characters each.
-  // Leave one blank to skip its slide.
-  WORDS: ['CALL', 'JOE'],
+  // Leave one blank to skip its slide. These are only the defaults: words
+  // saved from the deck's Time & Temp > Change sign words menu take their
+  // place (use "Reset to defaults" in that dialog to go back to these).
+  WORDS: ['BXTR', 'ACAD'],
   // Where short words sit: left, center or right.
   ALIGN: 'left',
 
@@ -147,7 +154,7 @@ var TT_CONFIG = {
   // The lobby display web app (Part 3).
   KIOSK: {
     // The "Publish to web" link for the deck.
-    PUBLISHED_URL: '',
+    PUBLISHED_URL: 'https://docs.google.com/presentation/d/e/2PACX-1vQ32hEgxnXBxonmCUn7KsAUJwK_0K-204wBhFfUbGzTqVIHl8vQbAkfUnwhNiik5vKIMjCI9ufMK8NM/pub?start=false&loop=false&delayms=3000',
     // How long slides stay up, in seconds. Put [seconds=20] in a slide's
     // speaker notes to give it its own time.
     OTHER_SECONDS: 12,
@@ -159,6 +166,12 @@ var TT_CONFIG = {
     // How long the sign's lights take to fade off (then on) between two sign
     // slides, like the real sign.
     LIGHT_FADE_SECONDS: 0.2,
+    // The TV's bulb glow, a soft blurred halo behind each lit bulb (the deck
+    // keeps its plain ring, since Slides can't blur). GLOW_SIZE is how far it
+    // spreads, in bulb widths. GLOW_BRIGHTNESS is its opacity, 0 to 1; 0
+    // turns it off.
+    GLOW_SIZE: 1.2,
+    GLOW_BRIGHTNESS: 0.9,
   },
 };
 // -----------------------------------------------------------------------------
@@ -347,6 +360,142 @@ function stopTimeAndTemp() {
     .forEach((t) => ScriptApp.deleteTrigger(t));
 }
 
+// ---- sign words menu
+//
+// The script has to be bound to the deck (Extensions > Apps Script) for the
+// menu to show up. The words are saved in Script Properties under "tt_words".
+
+/** Adds the Time & Temp menu to the deck. Runs by itself when the deck opens. */
+function onOpen() {
+  SlidesApp.getUi()
+    .createMenu('Time & Temp')
+    .addItem('Change sign words…', 'ttShowWordsDialog')
+    .addToUi();
+}
+
+/** Opens the dialog for changing the two words. The menu calls this. */
+function ttShowWordsDialog() {
+  const html = HtmlService.createHtmlOutput(TT_WORDS_DIALOG).setWidth(340).setHeight(300);
+  SlidesApp.getUi().showModalDialog(html, 'Sign words');
+}
+
+/** The words in use, the defaults and the characters the sign can draw. Called from the dialog. */
+function ttGetWords() {
+  return {
+    words: ttWords_(),
+    defaults: TT_CONFIG.WORDS.slice(0, 2),
+    chars: Object.keys(ttLoadGlyphs_()).filter((c) => c !== ' ').sort().join(''),
+  };
+}
+
+/**
+ * Saves two words, or the defaults when words is null, then repaints the deck.
+ * Called from the dialog. The TV page picks the change up within
+ * KIOSK.PLAYLIST_REFRESH_MINUTES.
+ */
+function ttSaveWords(words) {
+  // The lobby web app runs as you for anyone with its link, and any page it
+  // serves can call public functions. Signed-in deck editors have an email
+  // here; anonymous visitors to the web app don't.
+  if (!Session.getActiveUser().getEmail()) throw new Error('Sign in to change the sign words.');
+
+  const props = PropertiesService.getScriptProperties();
+  if (words === null) {
+    props.deleteProperty('tt_words');
+  } else {
+    const glyphs = ttLoadGlyphs_();
+    const clean = [0, 1].map((k) => String((words && words[k]) || '').trim().toUpperCase());
+    clean.forEach((word, k) => {
+      const chars = Array.from(word);
+      if (chars.length > TT.SLOTS) throw new Error('Word ' + (k + 1) + ' is longer than ' + TT.SLOTS + ' characters.');
+      const bad = chars.filter((c) => !glyphs[c]);
+      if (bad.length) throw new Error('The sign can\'t draw: ' + bad.join(' '));
+    });
+    props.setProperty('tt_words', JSON.stringify(clean));
+  }
+  if (props.getProperty('tt_glow')) ttWithLock_(() => ttPaintAll_(PRESENTATION_ID));
+  return ttWords_();
+}
+
+/** The two words: what the dialog saved, or TT_CONFIG.WORDS. */
+function ttWords_() {
+  const saved = PropertiesService.getScriptProperties().getProperty('tt_words');
+  return saved ? JSON.parse(saved) : TT_CONFIG.WORDS.slice(0, 2);
+}
+
+var TT_WORDS_DIALOG = `<!DOCTYPE html>
+<html>
+<head>
+<base target="_top">
+<style>
+  body { font: 14px Arial, sans-serif; margin: 0; padding: 4px 2px; color: #202124; }
+  label { display: block; margin: 0 0 12px; font-weight: bold; }
+  input { display: block; width: 100%; box-sizing: border-box; margin-top: 4px; padding: 8px;
+          font: bold 22px monospace; letter-spacing: 6px; text-transform: uppercase; }
+  .hint { color: #5f6368; font-size: 12px; margin: 0 0 14px; word-break: break-all; }
+  .buttons { display: flex; gap: 8px; }
+  button { padding: 8px 14px; font-size: 14px; cursor: pointer; }
+  #save { background: #1a73e8; color: #fff; border: 0; border-radius: 4px; }
+  #reset { margin-right: auto; }
+  #status { margin-top: 10px; min-height: 18px; font-size: 13px; }
+  .error { color: #c5221f; }
+</style>
+</head>
+<body>
+  <label>Word 1 <input id="w0" maxlength="4" autocomplete="off" disabled></label>
+  <label>Word 2 <input id="w1" maxlength="4" autocomplete="off" disabled></label>
+  <p class="hint">Up to 4 characters each. Leave one blank to skip it.<br>
+    Allowed: <span id="chars">…</span></p>
+  <div class="buttons">
+    <button id="reset" disabled>Reset to defaults</button>
+    <button id="cancel">Cancel</button>
+    <button id="save" disabled>Save</button>
+  </div>
+  <div id="status">Loading…</div>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const inputs = [$('w0'), $('w1')];
+  const buttons = [$('save'), $('reset')];
+  let defaults = [];
+
+  function busy(on, text) {
+    inputs.concat(buttons).forEach((el) => (el.disabled = on));
+    status(text || '');
+  }
+  function status(text, isError) {
+    $('status').textContent = text;
+    $('status').className = isError ? 'error' : '';
+  }
+  function show(words) {
+    inputs.forEach((el, k) => (el.value = words[k] || ''));
+  }
+  function save(words, done) {
+    busy(true, 'Saving…');
+    google.script.run
+      .withSuccessHandler((saved) => { show(saved); busy(false); status(done); setTimeout(() => google.script.host.close(), 1200); })
+      .withFailureHandler((e) => { busy(false); status(e.message, true); })
+      .ttSaveWords(words);
+  }
+
+  google.script.run
+    .withSuccessHandler((d) => {
+      defaults = d.defaults;
+      $('chars').textContent = d.chars;
+      show(d.words);
+      busy(false);
+      inputs[0].focus();
+    })
+    .withFailureHandler((e) => status(e.message, true))
+    .ttGetWords();
+
+  $('save').onclick = () => save(inputs.map((el) => el.value), 'Saved. The TV updates within a few minutes.');
+  $('reset').onclick = () => save(null, 'Back to ' + defaults.join(' / ') + '.');
+  $('cancel').onclick = () => google.script.host.close();
+  inputs.forEach((el) => el.addEventListener('keydown', (e) => { if (e.key === 'Enter') $('save').click(); }));
+</script>
+</body>
+</html>`;
+
 function ttInstallTrigger_() {
   stopTimeAndTemp();
   ScriptApp.newTrigger('updateTimeAndTemp').timeBased().everyMinutes(1).create();
@@ -411,9 +560,10 @@ function ttPaintAll_(id) {
   if (!props.getProperty('tt_glow')) throw new Error('Run setupTimeAndTemp first.');
   const glyphs = ttLoadGlyphs_();
   const temp = ttTemperature_();
+  const words = ttWords_();
   const frames = [
-    ttWordFrame_(TT_CONFIG.WORDS[0]),
-    ttWordFrame_(TT_CONFIG.WORDS[1]),
+    ttWordFrame_(words[0]),
+    ttWordFrame_(words[1]),
     { chars: ttTimeChars_(), colon: true, skip: false },
     temp === null
       ? { chars: ttLayout_('', 'left'), colon: false, skip: true }
@@ -625,14 +775,19 @@ function doGet() {
 function kioskData(withImage) {
   const kiosk = TT_CONFIG.KIOSK;
   const props = PropertiesService.getScriptProperties();
-  const signIds = JSON.parse(props.getProperty('tt_slides') || '[]');
+  const saved = props.getProperty('tt_slides') || '[]';
+  const signIds = JSON.parse(saved);
   const deck = SlidesApp.openById(PRESENTATION_ID);
 
   const slides = [];
   deck.getSlides().forEach((slide) => {
     const id = slide.getObjectId();
-    const sign = signIds.indexOf(id);
+    // Trust the bulbs over the saved IDs: a duplicated or recreated sign
+    // slide has a new ID but keeps its tt_s<k>_ lights.
+    let sign = ttSignIndex_(slide);
+    if (sign < 0) sign = signIds.indexOf(id);
     if (sign >= 0) {
+      signIds[sign] = id;
       slides.push({ id, sign, seconds: kiosk.SIGN_SECONDS });
       return;
     }
@@ -640,6 +795,8 @@ function kioskData(withImage) {
     // -1, not null: google.script.run drops null values on the way to the page.
     slides.push({ id, sign: -1, seconds: ttNotesSeconds_(slide) || kiosk.OTHER_SECONDS });
   });
+  // Repair tt_slides so the minute update skips the right temperature slide.
+  if (JSON.stringify(signIds) !== saved) props.setProperty('tt_slides', JSON.stringify(signIds));
 
   const pageW = deck.getPageWidth();
   const pageH = deck.getPageHeight();
@@ -651,13 +808,14 @@ function kioskData(withImage) {
     geometry: ttLayoutLights_(pageW, pageH),
     glyphs: ttLoadGlyphs_(),
     temp: ttTemperature_(),
-    words: TT_CONFIG.WORDS,
+    words: ttWords_(),
     align: TT_CONFIG.ALIGN,
     timeZone: TIME_ZONE,
     lightOn: TT_CONFIG.LIGHT_ON,
     lightOff: TT_CONFIG.LIGHT_OFF,
     background: TT_CONFIG.BACKGROUND,
-    glowAlpha: TT_CONFIG.GLOW_ALPHA,
+    glowSize: kiosk.GLOW_SIZE,
+    glowBrightness: kiosk.GLOW_BRIGHTNESS,
     fadeSeconds: kiosk.FADE_SECONDS,
     lightFadeSeconds: kiosk.LIGHT_FADE_SECONDS,
     refreshMinutes: kiosk.PLAYLIST_REFRESH_MINUTES,
@@ -709,6 +867,16 @@ function ttBuildingDataUrl_() {
 }
 
 // ---- helpers
+
+/** Which sign slide (0-3) this is, read from its bulbs' tt_s<k>_b<i> IDs, or -1. */
+function ttSignIndex_(slide) {
+  const pattern = new RegExp('^' + TT.PREFIX + 's([0-3])_b\\d+$');
+  for (const el of slide.getPageElements()) {
+    const match = el.getObjectId().match(pattern);
+    if (match) return Number(match[1]);
+  }
+  return -1;
+}
 
 function ttBulbId_(k, i) {
   return TT.PREFIX + 's' + k + '_b' + i;

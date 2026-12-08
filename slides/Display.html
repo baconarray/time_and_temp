@@ -17,7 +17,7 @@
     .layer.on { opacity: 1; }
     iframe.layer { width: 100%; height: 100%; border: 0; pointer-events: none; }
     #sign img, #sign svg { position: absolute; inset: 0; width: 100%; height: 100%; }
-    #sign circle { transition: fill 0.2s linear, stroke-opacity 0.2s linear; }
+    #sign circle.lit { transition: opacity 0.2s linear; }
     #message { position: absolute; left: 0; right: 0; bottom: 8px; color: #888;
       font: 14px sans-serif; text-align: center; }
   </style>
@@ -47,11 +47,23 @@
 
     let data = null;      // from kioskData()
     let temp = null;
-    let bulbs = [];       // SVG circles, in the order of data.geometry.lights
+    let bulbs = [];       // per light, in the order of data.geometry.lights: { on, halo } SVG circles
     let pos = -1;         // index into data.slides of the slide on screen
     let current = null;   // the slide on screen
     let timer = null;
     let shownSignKey = null;
+    let turns = 0;        // counts advance() calls, so a slow load can't reset a newer slide's timer
+
+    // For testing: Space, Right arrow or Page Down skips ahead; Left arrow or
+    // Page Up goes back. The timer restarts on the slide you land on.
+    const KEYS = { ' ': 1, ArrowRight: 1, PageDown: 1, ArrowLeft: -1, PageUp: -1 };
+    window.addEventListener('keydown', (e) => {
+      const dir = KEYS[e.key];
+      if (!dir || !data) return;
+      e.preventDefault();
+      clearTimeout(timer);
+      advance(dir);
+    });
 
     // ------------------------------------------------------------ server calls
 
@@ -121,31 +133,68 @@
 
       svg.setAttribute('viewBox', '0 0 ' + d.pageW + ' ' + d.pageH);
       const ns = 'http://www.w3.org/2000/svg';
-      bulbs = d.geometry.lights.map((light) => {
-        const c = document.createElementNS(ns, 'circle');
-        c.setAttribute('cx', light.x);
-        c.setAttribute('cy', light.y);
-        c.setAttribute('r', d.geometry.bulb / 2);
-        c.setAttribute('stroke', d.lightOn);
-        c.setAttribute('stroke-width', d.geometry.glow);
-        c.style.transitionDuration = d.lightFadeSeconds + 's';
-        svg.appendChild(c);
-        return c;
+      const el = (name, attrs, parent) => {
+        const e = document.createElementNS(ns, name);
+        Object.keys(attrs).forEach((k) => e.setAttribute(k, attrs[k]));
+        parent.appendChild(e);
+        return e;
+      };
+      const bulb = d.geometry.bulb;
+
+      // A lit bulb: a hot, nearly white center fading to the bulb color, then
+      // a darker rim, lit from the upper left.
+      const defs = el('defs', {}, svg);
+      const grad = el('radialGradient', { id: 'bulbOn', cx: '0.42', cy: '0.38', r: '0.62' }, defs);
+      el('stop', { offset: '0', 'stop-color': mix(d.lightOn, '#ffffff', 0.85) }, grad);
+      el('stop', { offset: '0.45', 'stop-color': d.lightOn }, grad);
+      el('stop', { offset: '1', 'stop-color': mix(d.lightOn, '#000000', 0.3) }, grad);
+
+      // The glow: halo circles behind the bulbs, blurred twice (a wide soft
+      // bloom plus a tighter, brighter one) and merged.
+      const glow = el('filter', { id: 'glow', filterUnits: 'userSpaceOnUse',
+        x: 0, y: 0, width: d.pageW, height: d.pageH }, defs);
+      el('feGaussianBlur', { in: 'SourceGraphic', stdDeviation: bulb * d.glowSize * 0.5, result: 'wide' }, glow);
+      el('feGaussianBlur', { in: 'SourceGraphic', stdDeviation: bulb * 0.2, result: 'tight' }, glow);
+      const merge = el('feMerge', {}, glow);
+      ['wide', 'tight'].forEach((r) => el('feMergeNode', { in: r }, merge));
+      const halos = el('g', { filter: 'url(#glow)', opacity: d.glowBrightness }, svg);
+      const lamps = el('g', {}, svg);
+
+      const lightFade = d.lightFadeSeconds + 's';
+      bulbs =d.geometry.lights.map((light) => {
+        const at = { cx: light.x, cy: light.y };
+        const halo = el('circle', Object.assign({ r: bulb * 0.7, fill: d.lightOn, class: 'lit' }, at), halos);
+        el('circle', Object.assign({ r: bulb / 2, fill: d.lightOff }, at), lamps);
+        const on = el('circle', Object.assign({ r: bulb / 2, fill: 'url(#bulbOn)', class: 'lit' }, at), lamps);
+        halo.style.transitionDuration = on.style.transitionDuration = lightFade;
+        return { on, halo };
       });
+      if (!(d.glowBrightness > 0)) halos.remove();
       paintLights(new Array(bulbs.length).fill(false));
+    }
+
+    /** Blends two #rrggbb colors: t = 0 gives a, t = 1 gives b. */
+    function mix(a, b, t) {
+      const ch = (hex, i) => parseInt(hex.slice(1 + 2 * i, 3 + 2 * i), 16);
+      return '#' + [0, 1, 2].map((i) =>
+        Math.round(ch(a, i) + (ch(b, i) - ch(a, i)) * t).toString(16).padStart(2, '0')).join('');
     }
 
     // ------------------------------------------------------------ playback
 
-    function advance() {
+    /** Moves to the next playable slide, or the previous one when dir is -1. */
+    function advance(dir = 1) {
       const slides = data.slides;
+      const turn = ++turns;
       let next = null;
       for (let tries = 0; tries < slides.length; tries++) {
-        pos = (pos + 1) % slides.length;
+        pos = (pos + dir + slides.length) % slides.length;
         if (playable(slides[pos])) { next = slides[pos]; break; }
       }
       if (!next) { schedule(5000); return; }
       show(next).then(() => {
+        // A key press may have moved on while this slide was loading.
+        if (turn !== turns) return;
         schedule(next.seconds * 1000);
         preloadAfter(pos);
       });
@@ -216,7 +265,12 @@
       frame.dataset.url = url;
       frame.loadedAt = Date.now();
       frame.ready = new Promise((resolve) => {
-        const finish = () => { clearTimeout(timeout); setTimeout(() => resolve(frame), SETTLE_MS); };
+        const finish = () => {
+          clearTimeout(timeout);
+          // Keep keyboard focus on this page if the embed grabbed it.
+          if (document.activeElement === frame) { frame.blur(); window.focus(); }
+          setTimeout(() => resolve(frame), SETTLE_MS);
+        };
         const timeout = setTimeout(() => resolve(frame), LOAD_TIMEOUT_MS);
         frame.onload = finish;
       });
@@ -254,9 +308,8 @@
     }
 
     function paintLights(state) {
-      bulbs.forEach((c, i) => {
-        c.style.fill = state[i] ? data.lightOn : data.lightOff;
-        c.style.strokeOpacity = state[i] ? data.glowAlpha : 0;
+      bulbs.forEach((b, i) => {
+        b.on.style.opacity = b.halo.style.opacity = state[i] ? 1 : 0;
       });
     }
 
