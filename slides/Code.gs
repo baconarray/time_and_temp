@@ -4,7 +4,8 @@
  *
  * This file has three parts that share one presentation:
  *
- *   PART 1, the kiosk weather updater (unchanged from the original kiosk.gs).
+ *   PART 1, the kiosk weather updater (the original kiosk.gs, now also reading
+ *     tags from the alt text description).
  *     Once a day, updateKioskWeather() rewrites the text boxes tagged WX_*.
  *
  *   PART 2, the Time and Temp sign. setupTimeAndTemp() adds four slides to the
@@ -36,7 +37,8 @@
  *   You label each text box using its alt-text "Title" field. The script finds
  *   boxes by that label and rewrites their text. Boxes you don't tag (like a
  *   static "HIGH" label) are left alone. To tag a box: right-click it >
- *   Alt text (or Ctrl+Alt+Y) > put the tag in the TITLE field.
+ *   Alt text (or Ctrl+Alt+Y) > type the tag as the whole alt text. (Decks that
+ *   still show a separate Title field can put it there instead.)
  *
  *   Tags the script fills (create only the ones you want):
  *     WX_DATE        ->  Wednesday, June 24, 2026
@@ -243,7 +245,7 @@ function updateKioskWeather() {
   });
 
   shapes.forEach(function (shape) {
-    var tag = shape.getTitle(); // alt-text "Title" field
+    var tag = altTag_(shape, 'WX_');
     if (tag && values.hasOwnProperty(tag)) {
       shape.getText().setText(values[tag]);
     }
@@ -279,6 +281,21 @@ function getWeather_() {
     low:        night ? night.temperature : '--',
     conditions: day   ? day.shortForecast : (night ? night.shortForecast : '')
   };
+}
+
+/**
+ * The tag starting with prefix (like 'WX_') in a shape's alt text, uppercased,
+ * or ''. The current Slides alt-text dialog has one box, which sets the
+ * description; older decks may have the tag in the title instead, so both
+ * are checked. Parts 1 and 4 use this.
+ */
+function altTag_(shape, prefix) {
+  var texts = [shape.getTitle(), shape.getDescription()];
+  for (var i = 0; i < texts.length; i++) {
+    var tag = String(texts[i] || '').trim().toUpperCase();
+    if (tag.indexOf(prefix) === 0) return tag;
+  }
+  return '';
 }
 
 /** Recursively gather shapes, including any nested inside groups. */
@@ -398,6 +415,25 @@ function updateTimeAndTemp() {
   ttWithLock_(() => ttPaintAll_(PRESENTATION_ID));
 }
 
+/**
+ * Repaints every light on the sign slides and resets which of them are
+ * skipped, ignoring what the last run saved. Use it when the deck's sign
+ * shows a jumble of lights, or a sign slide is skipped when it shouldn't be.
+ * The minute update only recolors lights it thinks changed, so once the deck
+ * stops matching the saved state (Undo pressed in the open deck, an old
+ * version restored, a run cut off), every update builds on the mismatch.
+ */
+function repaintTimeAndTemp() {
+  ttWithLock_(() => {
+    const props = PropertiesService.getScriptProperties();
+    for (let k = 0; k < TT.SLIDE_COUNT; k++) {
+      props.deleteProperty('tt_state_' + k);
+      props.deleteProperty('tt_skip_' + k);
+    }
+    ttPaintAll_(PRESENTATION_ID);
+  });
+}
+
 /** Stops the one-minute sign updates. The slides and the kiosk part are left alone. */
 function stopTimeAndTemp() {
   ScriptApp.getProjectTriggers()
@@ -416,7 +452,16 @@ function onOpen() {
     .createMenu('Time & Temp')
     .addItem('Change sign words…', 'ttShowWordsDialog')
     .addItem('Change graduation date…', 'gradShowDateDialog')
+    .addSeparator()
+    .addItem('Repaint sign (fixes jumbled lights)', 'ttRepaintFromMenu')
     .addToUi();
+}
+
+/** Runs repaintTimeAndTemp from the menu, then says what each sign slide shows. */
+function ttRepaintFromMenu() {
+  repaintTimeAndTemp();
+  const ui = SlidesApp.getUi();
+  ui.alert('Sign repainted', PropertiesService.getScriptProperties().getProperty('tt_last_paint') || '', ui.ButtonSet.OK);
 }
 
 /** Opens the dialog for changing the two words. The menu calls this. */
@@ -650,6 +695,14 @@ function ttPaintAll_(id) {
     console.warn('Could not change skipped slides: ' + e);
   }
   props.setProperties(saves);
+
+  // Say what each slide shows, so a skipped slide can be explained.
+  const names = ['Word 1', 'Word 2', 'Time', 'Temperature'];
+  const summary = frames.map((f, k) => names[k] + ': ' + (f.skip
+    ? 'skipped (' + (k === 3 ? 'no temperature reading' : 'blank word') + ')'
+    : '"' + f.chars.join('') + '"')).join('\n');
+  props.setProperty('tt_last_paint', summary);
+  console.log(summary);
 }
 
 function ttPaintRequest_(objectId, on, glow) {
@@ -987,7 +1040,7 @@ function updateGraduationCountdown() {
   let changed = false;
   const found = [];
   shapes.forEach((shape) => {
-    const tag = gradTag_(shape);
+    const tag = altTag_(shape, 'GRAD_');
     if (!tag) return;
     if (!values.hasOwnProperty(tag)) {
       console.warn('Unknown countdown tag "' + tag + '". Tags: ' + Object.keys(values).join(', '));
@@ -1005,19 +1058,6 @@ function updateGraduationCountdown() {
     : 'Countdown: no text boxes tagged GRAD_* were found. Put the tag in the box\'s alt text.');
   // Save now, so the sign's Slides API requests that follow see the deck as it is.
   if (changed) deck.saveAndClose();
-}
-
-/**
- * The GRAD_* tag in a shape's alt text, uppercased, or ''. The current Slides
- * alt-text dialog has one box, which sets the description; older decks may
- * have the tag in the title instead, so both are checked.
- */
-function gradTag_(shape) {
-  for (const text of [shape.getTitle(), shape.getDescription()]) {
-    const tag = String(text || '').trim().toUpperCase();
-    if (tag.startsWith('GRAD_')) return tag;
-  }
-  return '';
 }
 
 /** The graduation date as 'yyyy-MM-dd HH:mm': what the dialog saved, or GRAD_CONFIG.DATE. */
