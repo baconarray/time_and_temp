@@ -19,6 +19,10 @@
  *     positions and drawing, so the clock is live to the second instead of
  *     waiting minutes for the deck to republish.
  *
+ *   PART 4, the graduation countdown. Every minute, the same trigger as Part
+ *     2 rewrites the text boxes tagged GRAD_* with the days, hours and
+ *     minutes left until graduation.
+ *
  * Parts 1 and 2 don't touch each other's work:
  *   - Part 2 only changes or deletes its own four slides (their IDs are saved
  *     in Script Properties, and they hold lights with "tt_" IDs). Every other
@@ -94,6 +98,29 @@
  *   The page doesn't need the one-minute trigger. If the TV is the only place
  *   the sign is seen, you can run stopTimeAndTemp. The sign slides inside the
  *   deck then stay frozen, but the TV still shows the right time.
+ *
+ * SETUP, Part 4 (one time, after Part 2):
+ *   1. Make the countdown slide however you like. Tag each text box by
+ *      right-clicking it > Alt text and typing the tag as the whole alt text
+ *      (a Title field works too, on decks that still show one). Tags the
+ *      script fills (use only the ones you want):
+ *        GRAD_DAYS            ->  176
+ *        GRAD_HOURS           ->  4
+ *        GRAD_MINUTES         ->  32
+ *        GRAD_DAYS_LABEL      ->  days     ("day" when it's 1)
+ *        GRAD_HOURS_LABEL     ->  hours    ("hour" when it's 1)
+ *        GRAD_MINUTES_LABEL   ->  minutes  ("minute" when it's 1)
+ *        GRAD_COUNTDOWN       ->  176 days, 4 hours, 32 minutes
+ *        GRAD_DATE            ->  Saturday, June 5, 2027 at 11:00 AM
+ *      After graduation starts, every number reads 0.
+ *   2. Run updateGraduationCountdown once to fill them in. After that, the
+ *      one-minute Time and Temp trigger keeps them current, so
+ *      stopTimeAndTemp stops the countdown too.
+ *   Changing the date: in the deck, Time & Temp > Change graduation date.
+ *   The countdown uses calendar days in TIME_ZONE, so it stays on whole days
+ *   across the daylight saving change.
+ *   The TV shows this slide from the published deck, so it can run a few
+ *   minutes behind the deck.
  *
  * Don't copy, paste or regroup the sign's lights (IDs like tt_s2_b17), or
  * updateTimeAndTemp won't find them.
@@ -173,6 +200,14 @@ var TT_CONFIG = {
     GLOW_SIZE: 1.2,
     GLOW_BRIGHTNESS: 0.9,
   },
+};
+
+// Graduation countdown (Part 4). It counts down to this date and time in
+// TIME_ZONE, written as 'yyyy-MM-dd HH:mm' (24-hour). This is only the
+// default: a date saved from the deck's Time & Temp > Change graduation date
+// menu takes its place.
+var GRAD_CONFIG = {
+  DATE: '2027-06-05 11:00',
 };
 // -----------------------------------------------------------------------------
 
@@ -348,8 +383,18 @@ function setupTimeAndTemp() {
   });
 }
 
-/** Repaints whatever changed on the sign slides. The trigger runs this every minute. */
+/**
+ * Repaints whatever changed on the sign slides, and updates the graduation
+ * countdown (Part 4). The trigger runs this every minute.
+ */
 function updateTimeAndTemp() {
+  // The countdown goes first: it uses SlidesApp, which has to save before the
+  // sign's Slides API requests. A failure here shouldn't stop the sign.
+  try {
+    updateGraduationCountdown();
+  } catch (e) {
+    console.warn('Graduation countdown update failed: ' + e);
+  }
   ttWithLock_(() => ttPaintAll_(PRESENTATION_ID));
 }
 
@@ -370,6 +415,7 @@ function onOpen() {
   SlidesApp.getUi()
     .createMenu('Time & Temp')
     .addItem('Change sign words…', 'ttShowWordsDialog')
+    .addItem('Change graduation date…', 'gradShowDateDialog')
     .addToUi();
 }
 
@@ -911,3 +957,245 @@ function ttWithLock_(fn) {
     lock.releaseLock();
   }
 }
+
+
+// =============================================================================
+// PART 4: graduation countdown
+// =============================================================================
+//
+// The date is saved in Script Properties under "grad_date", as
+// 'yyyy-MM-dd HH:mm' in TIME_ZONE. Read it through gradDate_(), not
+// GRAD_CONFIG.
+
+var GRAD_FORMAT = 'yyyy-MM-dd HH:mm';
+
+/**
+ * Rewrites the text boxes tagged GRAD_* with the time left until graduation.
+ * updateTimeAndTemp runs this every minute. Run it by hand once after
+ * tagging the boxes.
+ */
+function updateGraduationCountdown() {
+  const values = gradValues_(gradDate_(), new Date());
+  // The sign slides hold hundreds of lights and no tags, so skip them.
+  const signIds = JSON.parse(PropertiesService.getScriptProperties().getProperty('tt_slides') || '[]');
+  const deck = SlidesApp.openById(PRESENTATION_ID);
+  const shapes = [];
+  deck.getSlides().forEach((slide) => {
+    if (!signIds.includes(slide.getObjectId())) collectShapes_(slide.getPageElements(), shapes);
+  });
+
+  let changed = false;
+  const found = [];
+  shapes.forEach((shape) => {
+    const tag = gradTag_(shape);
+    if (!tag) return;
+    if (!values.hasOwnProperty(tag)) {
+      console.warn('Unknown countdown tag "' + tag + '". Tags: ' + Object.keys(values).join(', '));
+      return;
+    }
+    found.push(tag);
+    const text = shape.getText();
+    // asString() ends with the box's final newline.
+    if (text.asString().replace(/\n$/, '') === values[tag]) return;
+    text.setText(values[tag]);
+    changed = true;
+  });
+  console.log(found.length
+    ? 'Countdown: ' + values.GRAD_COUNTDOWN + '. Filled ' + found.join(', ') + '.'
+    : 'Countdown: no text boxes tagged GRAD_* were found. Put the tag in the box\'s alt text.');
+  // Save now, so the sign's Slides API requests that follow see the deck as it is.
+  if (changed) deck.saveAndClose();
+}
+
+/**
+ * The GRAD_* tag in a shape's alt text, uppercased, or ''. The current Slides
+ * alt-text dialog has one box, which sets the description; older decks may
+ * have the tag in the title instead, so both are checked.
+ */
+function gradTag_(shape) {
+  for (const text of [shape.getTitle(), shape.getDescription()]) {
+    const tag = String(text || '').trim().toUpperCase();
+    if (tag.startsWith('GRAD_')) return tag;
+  }
+  return '';
+}
+
+/** The graduation date as 'yyyy-MM-dd HH:mm': what the dialog saved, or GRAD_CONFIG.DATE. */
+function gradDate_() {
+  return PropertiesService.getScriptProperties().getProperty('grad_date') || GRAD_CONFIG.DATE;
+}
+
+/**
+ * The text for every GRAD_* tag at the moment now. The count uses wall-clock
+ * time in TIME_ZONE, so the daylight saving change between now and June
+ * doesn't leave it an hour off whole days. Minutes round up, so it reaches 0
+ * right when graduation starts and stays at 0 after.
+ */
+function gradValues_(date, now) {
+  const target = Utilities.parseDate(date, TIME_ZONE, GRAD_FORMAT);
+  let left = 0;
+  if (now < target) {
+    const wallNow = Date.parse(Utilities.formatDate(now, TIME_ZONE, "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'"));
+    const wallTarget = Date.parse(date.replace(' ', 'T') + ':00.000Z');
+    left = Math.max(0, Math.ceil((wallTarget - wallNow) / 60000));
+  }
+  const days = Math.floor(left / 1440);
+  const hours = Math.floor((left % 1440) / 60);
+  const minutes = left % 60;
+  const unit = (n, word) => (n === 1 ? word : word + 's');
+  return {
+    GRAD_DAYS: String(days),
+    GRAD_HOURS: String(hours),
+    GRAD_MINUTES: String(minutes),
+    GRAD_DAYS_LABEL: unit(days, 'day'),
+    GRAD_HOURS_LABEL: unit(hours, 'hour'),
+    GRAD_MINUTES_LABEL: unit(minutes, 'minute'),
+    GRAD_COUNTDOWN: days + ' ' + unit(days, 'day') + ', ' + hours + ' ' + unit(hours, 'hour') + ', ' +
+      minutes + ' ' + unit(minutes, 'minute'),
+    GRAD_DATE: Utilities.formatDate(target, TIME_ZONE, "EEEE, MMMM d, yyyy 'at' h:mm a"),
+  };
+}
+
+/** Throws unless text is a real 'yyyy-MM-dd HH:mm' date and time in TIME_ZONE. */
+function gradCheck_(text) {
+  if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(text)) throw new Error('Pick a date and a time.');
+  // parseDate is lenient (February 30 becomes March 2), so the date has to
+  // come back unchanged. This also rejects times skipped by daylight saving.
+  const parsed = Utilities.parseDate(text, TIME_ZONE, GRAD_FORMAT);
+  if (Utilities.formatDate(parsed, TIME_ZONE, GRAD_FORMAT) !== text) {
+    throw new Error(text + ' isn\'t a real date and time.');
+  }
+}
+
+// ---- graduation date menu
+
+/** Opens the dialog for changing the graduation date. The menu calls this. */
+function gradShowDateDialog() {
+  const html = HtmlService.createHtmlOutput(GRAD_DATE_DIALOG).setWidth(340).setHeight(270);
+  SlidesApp.getUi().showModalDialog(html, 'Graduation date');
+}
+
+/** The date in use, the default, and how they read. Called from the dialog. */
+function gradGetDate() {
+  const current = gradDate_();
+  const split = (text) => ({ date: text.split(' ')[0], time: text.split(' ')[1] });
+  return {
+    current: split(current),
+    defaults: split(GRAD_CONFIG.DATE),
+    label: gradValues_(current, new Date()).GRAD_DATE,
+    defaultLabel: gradValues_(GRAD_CONFIG.DATE, new Date()).GRAD_DATE,
+    timeZone: TIME_ZONE,
+  };
+}
+
+/**
+ * Saves the graduation date ({ date: 'yyyy-MM-dd', time: 'HH:mm' }), or the
+ * default when value is null, then updates the countdown in the deck. Called
+ * from the dialog.
+ */
+function gradSaveDate(value) {
+  // Same guard as ttSaveWords: the "Anyone" web app can call public functions.
+  if (!Session.getActiveUser().getEmail()) throw new Error('Sign in to change the graduation date.');
+
+  const props = PropertiesService.getScriptProperties();
+  if (value === null) {
+    props.deleteProperty('grad_date');
+  } else {
+    const text = String((value && value.date) || '').trim() + ' ' + String((value && value.time) || '').trim();
+    gradCheck_(text);
+    props.setProperty('grad_date', text);
+  }
+  updateGraduationCountdown();
+  return gradGetDate();
+}
+
+var GRAD_DATE_DIALOG = `<!DOCTYPE html>
+<html>
+<head>
+<base target="_top">
+<style>
+  body { font: 14px Arial, sans-serif; margin: 0; padding: 4px 2px; color: #202124; }
+  .row { display: flex; gap: 10px; margin-bottom: 10px; }
+  label { display: block; flex: 1; font-weight: bold; }
+  input { display: block; width: 100%; box-sizing: border-box; margin-top: 4px; padding: 8px; font-size: 15px; }
+  .hint { color: #5f6368; font-size: 12px; margin: 0 0 14px; }
+  #preview { font-weight: bold; color: #202124; }
+  .buttons { display: flex; gap: 8px; }
+  button { padding: 8px 14px; font-size: 14px; cursor: pointer; }
+  #save { background: #1a73e8; color: #fff; border: 0; border-radius: 4px; }
+  #reset { margin-right: auto; }
+  #status { margin-top: 10px; min-height: 18px; font-size: 13px; }
+  .error { color: #c5221f; }
+</style>
+</head>
+<body>
+  <div class="row">
+    <label>Date <input id="date" type="date" required disabled></label>
+    <label>Time <input id="time" type="time" required disabled></label>
+  </div>
+  <p class="hint"><span id="preview">…</span><br>
+    Time zone: <span id="zone">…</span></p>
+  <div class="buttons">
+    <button id="reset" disabled>Reset to default</button>
+    <button id="cancel">Cancel</button>
+    <button id="save" disabled>Save</button>
+  </div>
+  <div id="status">Loading…</div>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const inputs = [$('date'), $('time')];
+  const buttons = [$('save'), $('reset')];
+  let defaultLabel = '';
+
+  function busy(on, text) {
+    inputs.concat(buttons).forEach((el) => (el.disabled = on));
+    status(text || '');
+  }
+  function status(text, isError) {
+    $('status').textContent = text;
+    $('status').className = isError ? 'error' : '';
+  }
+  function show(value) {
+    $('date').value = value.date;
+    $('time').value = value.time;
+    preview();
+  }
+  // How the picked date reads, worked out here so it updates as you type.
+  // The weekday of a plain date doesn't depend on the time zone.
+  function preview() {
+    const d = $('date').value, t = $('time').value;
+    if (!d || !t) { $('preview').textContent = 'Pick a date and a time.'; return; }
+    const parts = d.split('-').map(Number), hm = t.split(':').map(Number);
+    const day = new Date(parts[0], parts[1] - 1, parts[2], hm[0], hm[1]);
+    $('preview').textContent =
+      day.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }) +
+      ' at ' + day.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  }
+  function save(value, done) {
+    busy(true, 'Saving…');
+    google.script.run
+      .withSuccessHandler((d) => { show(d.current); busy(false); status(done(d)); setTimeout(() => google.script.host.close(), 1500); })
+      .withFailureHandler((e) => { busy(false); status(e.message, true); })
+      .gradSaveDate(value);
+  }
+
+  google.script.run
+    .withSuccessHandler((d) => {
+      defaultLabel = d.defaultLabel;
+      $('zone').textContent = d.timeZone;
+      show(d.current);
+      busy(false);
+      inputs[0].focus();
+    })
+    .withFailureHandler((e) => status(e.message, true))
+    .gradGetDate();
+
+  inputs.forEach((el) => el.addEventListener('input', preview));
+  inputs.forEach((el) => el.addEventListener('keydown', (e) => { if (e.key === 'Enter') $('save').click(); }));
+  $('save').onclick = () => save({ date: $('date').value, time: $('time').value },
+    (d) => 'Saved: ' + d.label + '. The TV updates within a few minutes.');
+  $('reset').onclick = () => save(null, () => 'Back to ' + defaultLabel + '.');
+  $('cancel').onclick = () => google.script.host.close();
+</script>
+</body>
+</html>`;
